@@ -1,0 +1,56 @@
+#! /bin/sh
+
+version=1.9.17p2
+revision=2
+tarball_url="https://github.com/sudo-project/sudo/releases/download/v${version}/sudo-${version}.tar.gz"
+tarball_blake2b="dd42ff4fd571ba8489cc59d71a09c7e0483d21daf9faf7e697beedc04d9f170b01e60446af179c949a3da115b616fbec07aff8fbf8b7d502161c24d1b35b7a69"
+source_hostdeps="autoconf automake libtool pkg-config"
+imagedeps="build-essential"
+hostdeps="gcc pkg-config"
+deps="core-libs openpam zlib"
+
+prepare() {
+    autotools_regen
+}
+
+configure() {
+    autotools_configure \
+        --libexecdir=${prefix}/lib \
+        --with-pam \
+        --with-pam-login \
+        --with-rundir=/run/sudo \
+        --with-vardir=/var/db/sudo \
+        --with-env-editor \
+        --with-editor=/usr/bin/vi \
+        --with-secure-path="/usr/local/sbin:/usr/local/bin:/usr/bin" \
+        --with-passprompt="[sudo] password for %p: " \
+        --without-sendmail \
+        --enable-static-sudoers \
+        --enable-tmpfiles.d=no \
+        --disable-log-server \
+        --disable-log-client
+}
+
+build() {
+    make -j${parallelism}
+}
+
+package() {
+    DESTDIR="${dest_dir}" make install INSTALL_OWNER=
+
+    install -Dm644 /dev/stdin "${dest_dir}/etc/pam.d/sudo" <<PAM
+#%PAM-1.0
+auth        required    pam_unix.so
+account     required    pam_unix.so
+password    required    pam_unix.so
+session     required    pam_unix.so
+PAM
+
+    cp "${dest_dir}/etc/pam.d/sudo" "${dest_dir}/etc/pam.d/sudo-i"
+
+    sed -i 's/^# %wheel ALL=(ALL:ALL) ALL$/%wheel ALL=(ALL:ALL) ALL/' "${dest_dir}/etc/sudoers"
+    chmod 0440 "${dest_dir}/etc/sudoers"
+    chmod 4755 "${dest_dir}${prefix}/bin/sudo"
+
+    post_package_strip
+}
