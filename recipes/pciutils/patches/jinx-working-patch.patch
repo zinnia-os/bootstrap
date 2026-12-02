@@ -1,0 +1,448 @@
+diff -urN --no-dereference pciutils-clean/lib/configure pciutils-workdir/lib/configure
+--- pciutils-clean/lib/configure
++++ pciutils-workdir/lib/configure
+@@ -235,6 +235,14 @@
+ 		IDSDIR="DEVS:"
+ 		echo >>$m 'CC=gcc'
+ 		;;
++	zinnia)
++		echo_n " zinnia-sysfs"
++		echo >>$c '#define PCI_HAVE_PM_ZINNIA_SYSFS'
++		echo >>$c '#define PCI_PATH_ZINNIA_SYSFS "/sys/pci"'
++		echo >>$c '#define PCI_HAVE_64BIT_ADDRESS'
++		LSPCIDIR=BINDIR
++		LIBRESOLV=
++		;;
+ 	rt_thread_smart)
+ 		echo >>$c '#define PCI_PATH_RT_THREAD_SMART_DM "/proc/pci"'
+ 		echo >>$c '#define PCI_HAVE_64BIT_ADDRESS'
+diff -urN --no-dereference pciutils-clean/lib/init.c pciutils-workdir/lib/init.c
+--- pciutils-clean/lib/init.c
++++ pciutils-workdir/lib/init.c
+@@ -168,6 +168,11 @@
+ #else
+   NULL,
+ #endif
++#ifdef PCI_HAVE_PM_ZINNIA_SYSFS
++  &pm_zinnia_sysfs,
++#else
++  NULL,
++#endif
+ };
+ 
+ // If PCI_ACCESS_AUTO is selected, we probe the access methods in this order
+@@ -187,6 +192,7 @@
+   PCI_ACCESS_WIN32_SYSDBG,
+   PCI_ACCESS_AOS_EXPANSION,
+   PCI_ACCESS_RT_THREAD_SMART_DM,
++  PCI_ACCESS_ZINNIA_SYSFS,
+   // Low-level methods poking the hardware directly
+   PCI_ACCESS_ECAM,
+   PCI_ACCESS_I386_TYPE1,
+diff -urN --no-dereference pciutils-clean/lib/internal.h pciutils-workdir/lib/internal.h
+--- pciutils-clean/lib/internal.h
++++ pciutils-workdir/lib/internal.h
+@@ -140,6 +140,7 @@
+ void pci_scan_caps(struct pci_dev *, unsigned int want_fields);
+ void pci_free_caps(struct pci_dev *);
+ 
++extern struct pci_methods pm_zinnia_sysfs;
+ extern struct pci_methods pm_intel_conf1, pm_intel_conf2, pm_linux_proc,
+ 	pm_fbsd_device, pm_aix_device, pm_nbsd_libpci, pm_obsd_device,
+ 	pm_dump, pm_linux_sysfs, pm_darwin, pm_sylixos_device, pm_hurd,
+diff -urN --no-dereference pciutils-clean/lib/Makefile pciutils-workdir/lib/Makefile
+--- pciutils-clean/lib/Makefile
++++ pciutils-workdir/lib/Makefile
+@@ -99,6 +99,10 @@
+ OBJS += rt-thread-smart-dm
+ endif
+ 
++ifdef PCI_HAVE_PM_ZINNIA_SYSFS
++OBJS += zinnia
++endif
++
+ all: $(PCILIB) $(PCILIBPC)
+ 
+ ifeq ($(SHARED),no)
+diff -urN --no-dereference pciutils-clean/lib/pci.h pciutils-workdir/lib/pci.h
+--- pciutils-clean/lib/pci.h
++++ pciutils-workdir/lib/pci.h
+@@ -57,6 +57,7 @@
+   PCI_ACCESS_ECAM,			/* PCIe ECAM via /dev/mem */
+   PCI_ACCESS_AOS_EXPANSION,		/* AmigaOS Expansion library */
+   PCI_ACCESS_RT_THREAD_SMART_DM,	/* RT-Thread Smart pci */
++  PCI_ACCESS_ZINNIA_SYSFS,		/* Zinnia /sys/pci */
+   PCI_ACCESS_MAX
+ };
+ 
+diff -urN --no-dereference pciutils-clean/lib/sysdep.h pciutils-workdir/lib/sysdep.h
+--- pciutils-clean/lib/sysdep.h
++++ pciutils-workdir/lib/sysdep.h
+@@ -91,6 +91,10 @@
+ #include <endian.h>
+ #endif
+ 
++#ifdef PCI_OS_ZINNIA
++#include <endian.h>
++#endif
++
+ #ifdef PCI_OS_DJGPP
+   #define BIG_ENDIAN 4321
+   #define LITTLE_ENDIAN	1234
+diff -urN --no-dereference pciutils-clean/lib/zinnia.c pciutils-workdir/lib/zinnia.c
+--- pciutils-clean/lib/zinnia.c
++++ pciutils-workdir/lib/zinnia.c
+@@ -0,0 +1,311 @@
++/*
++ *	The PCI Library -- Zinnia /sys/pci access
++ *
++ *	Can be freely distributed and used under the terms of the GNU GPL v2+.
++ *
++ *	SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "internal.h"
++
++#define ZINNIA_BARS 6
++
++static void
++zinnia_config(struct pci_access *a)
++{
++  pci_define_param(a, "zinnia.path", PCI_PATH_ZINNIA_SYSFS, "Path to the PCI subsystem in sysfs");
++}
++
++static int
++zinnia_detect(struct pci_access *a)
++{
++  char *path = pci_get_param(a, "zinnia.path");
++
++  if (access(path, R_OK))
++    {
++      a->debug("...cannot open %s", path);
++      return 0;
++    }
++  a->debug("...using %s", path);
++  return 1;
++}
++
++static void
++zinnia_init(struct pci_access *a)
++{
++  a->fd = -1;
++}
++
++static void
++zinnia_cleanup(struct pci_access *a)
++{
++  if (a->fd >= 0)
++    {
++      close(a->fd);
++      a->fd = -1;
++    }
++}
++
++static void
++zinnia_obj_path(struct pci_dev *d, const char *object, char *buf, size_t size)
++{
++  int n = snprintf(buf, size, "%s/%04x:%02x:%02x.%x/%s", pci_get_param(d->access, "zinnia.path"),
++		   d->domain, d->bus, d->dev, d->func, object);
++  if (n < 0 || (size_t) n >= size)
++    d->access->error("File name too long");
++}
++
++static int
++zinnia_get_attr(struct pci_dev *d, const char *object, void *buf, size_t len)
++{
++  char path[PATH_MAX];
++  zinnia_obj_path(d, object, path, sizeof(path));
++
++  int fd = open(path, O_RDONLY);
++  if (fd < 0)
++    return 0;
++  ssize_t n = pread(fd, buf, len, 0);
++  close(fd);
++  return n == (ssize_t) len;
++}
++
++static void
++zinnia_scan(struct pci_access *a)
++{
++  char *path = pci_get_param(a, "zinnia.path");
++  DIR *dir = opendir(path);
++  struct dirent *entry;
++
++  if (!dir)
++    a->error("Cannot open %s", path);
++
++  while ((entry = readdir(dir)))
++    {
++      unsigned int dom, bus, dev, func;
++      char extra;
++
++      if (sscanf(entry->d_name, "%x:%x:%x.%x%c", &dom, &bus, &dev, &func, &extra) != 4)
++	continue;
++      if (dom > 0x7fffffff || bus > 0xff || dev > 0x1f || func > 7)
++	continue;
++
++      struct pci_dev *d = pci_alloc_dev(a);
++      d->domain = dom;
++      d->bus = bus;
++      d->dev = dev;
++      d->func = func;
++      pci_link_dev(a, d);
++    }
++
++  closedir(dir);
++}
++
++static int
++zinnia_bar_count(struct pci_dev *d)
++{
++  switch (pci_read_byte(d, PCI_HEADER_TYPE) & 0x7f)
++    {
++    case PCI_HEADER_TYPE_NORMAL:
++      return 6;
++    case PCI_HEADER_TYPE_BRIDGE:
++      return 2;
++    default:
++      return 0;
++    }
++}
++
++static void
++zinnia_fill_io_flags(struct pci_dev *d)
++{
++  int count = zinnia_bar_count(d);
++
++  memset(d->flags, 0, sizeof(d->flags));
++  for (int i = 0; i < count; i++)
++    {
++      u32 bar = pci_read_long(d, PCI_BASE_ADDRESS_0 + i * 4);
++      if (!bar || bar == (u32) ~0)
++	continue;
++      if ((bar & PCI_BASE_ADDRESS_SPACE) == PCI_BASE_ADDRESS_SPACE_IO)
++	{
++	  d->flags[i] = PCI_IORESOURCE_IO;
++	  continue;
++	}
++
++      d->flags[i] = PCI_IORESOURCE_MEM;
++      if (bar & PCI_BASE_ADDRESS_MEM_PREFETCH)
++	d->flags[i] |= PCI_IORESOURCE_PREFETCH;
++      if ((bar & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 && i + 1 < count)
++	{
++	  d->flags[i] |= PCI_IORESOURCE_MEM_64;
++	  i++;
++	}
++    }
++}
++
++static void
++zinnia_fill_info(struct pci_dev *d, unsigned int flags)
++{
++  if (!d->access->buscentric)
++    {
++      if (want_fill(d, flags, PCI_FILL_IDENT))
++	{
++	  u16 vendor, device;
++	  if (zinnia_get_attr(d, "vendor", &vendor, sizeof(vendor)) &&
++	      zinnia_get_attr(d, "device", &device, sizeof(device)))
++	    {
++	      d->vendor_id = vendor;
++	      d->device_id = device;
++	    }
++	  else
++	    clear_fill(d, PCI_FILL_IDENT);
++	}
++
++      int want_class = want_fill(d, flags, PCI_FILL_CLASS);
++      int want_class_ext = want_fill(d, flags, PCI_FILL_CLASS_EXT);
++      if (want_class || want_class_ext)
++	{
++	  u32 class;
++	  if (zinnia_get_attr(d, "class", &class, sizeof(class)))
++	    {
++	      if (want_class)
++		d->device_class = class >> 8;
++	      if (want_class_ext)
++		{
++		  d->prog_if = class & 0xff;
++		  d->rev_id = pci_read_byte(d, PCI_REVISION_ID);
++		}
++	    }
++	  else
++	    clear_fill(d, PCI_FILL_CLASS | PCI_FILL_CLASS_EXT);
++	}
++
++      if (want_fill(d, flags, PCI_FILL_SIZES | PCI_FILL_IO_FLAGS))
++	{
++	  u64 sizes[ZINNIA_BARS];
++	  if (zinnia_get_attr(d, "bar_size", sizes, sizeof(sizes)))
++	    {
++	      for (int i = 0; i < ZINNIA_BARS; i++)
++		d->size[i] = sizes[i];
++	      d->rom_size = 0;
++	    }
++	  else
++	    clear_fill(d, PCI_FILL_SIZES);
++	  zinnia_fill_io_flags(d);
++	}
++    }
++
++  if (want_fill(d, flags, PCI_FILL_DRIVER))
++    {
++      char path[PATH_MAX];
++      char target[PATH_MAX];
++      zinnia_obj_path(d, "driver", path, sizeof(path));
++
++      ssize_t len = readlink(path, target, sizeof(target) - 1);
++      if (len > 0)
++	{
++	  target[len] = '\0';
++	  char *driver = strrchr(target, '/');
++	  pci_set_property(d, PCI_FILL_DRIVER, driver ? driver + 1 : target);
++	}
++      else
++	clear_fill(d, PCI_FILL_DRIVER);
++    }
++
++  pci_generic_fill_info(d, flags);
++}
++
++static int
++zinnia_setup(struct pci_dev *d, int rw)
++{
++  struct pci_access *a = d->access;
++
++  if (a->cached_dev != d || a->fd_rw < rw)
++    {
++      char path[PATH_MAX];
++
++      if (a->fd >= 0)
++	close(a->fd);
++
++      zinnia_obj_path(d, "config", path, sizeof(path));
++      a->fd_rw = a->writeable || rw;
++      a->fd = open(path, a->fd_rw ? O_RDWR : O_RDONLY);
++      if (a->fd < 0 && !rw && errno == EACCES)
++	{
++	  zinnia_obj_path(d, "config_header", path, sizeof(path));
++	  a->fd_rw = 0;
++	  a->fd = open(path, O_RDONLY);
++	}
++      if (a->fd < 0)
++	a->warning("Cannot open %s: %s", path, strerror(errno));
++      a->cached_dev = d;
++    }
++  return a->fd;
++}
++
++static int
++zinnia_read(struct pci_dev *d, int pos, byte *buf, int len)
++{
++  int fd = zinnia_setup(d, 0);
++  ssize_t res;
++
++  if (fd < 0)
++    return 0;
++  res = pread(fd, buf, len, pos);
++  if (res < 0)
++    {
++      d->access->warning("zinnia_read: read failed: %s", strerror(errno));
++      return 0;
++    }
++  return res == len;
++}
++
++static int
++zinnia_write(struct pci_dev *d, int pos, byte *buf, int len)
++{
++  int fd = zinnia_setup(d, 1);
++  ssize_t res;
++
++  if (fd < 0)
++    return 0;
++  res = pwrite(fd, buf, len, pos);
++  if (res < 0)
++    {
++      d->access->warning("zinnia_write: write failed: %s", strerror(errno));
++      return 0;
++    }
++  if (res != len)
++    {
++      d->access->warning("zinnia_write: tried to write %d bytes at %d, but only %d succeeded", len, pos, (int) res);
++      return 0;
++    }
++  return 1;
++}
++
++static void
++zinnia_cleanup_dev(struct pci_dev *d)
++{
++  if (d->access->cached_dev == d)
++    d->access->cached_dev = NULL;
++}
++
++struct pci_methods pm_zinnia_sysfs = {
++  .name = "zinnia-sysfs",
++  .help = "Zinnia /sys/pci",
++  .config = zinnia_config,
++  .detect = zinnia_detect,
++  .init = zinnia_init,
++  .cleanup = zinnia_cleanup,
++  .scan = zinnia_scan,
++  .fill_info = zinnia_fill_info,
++  .read = zinnia_read,
++  .write = zinnia_write,
++  .cleanup_dev = zinnia_cleanup_dev,
++};
+diff -urN --no-dereference pciutils-clean/ls-kernel.c pciutils-workdir/ls-kernel.c
+--- pciutils-clean/ls-kernel.c
++++ pciutils-workdir/ls-kernel.c
+@@ -13,7 +13,7 @@
+ 
+ #include "lspci.h"
+ 
+-#ifdef PCI_OS_LINUX
++#if defined(PCI_OS_LINUX) || defined(PCI_OS_ZINNIA)
+ 
+ #include <sys/utsname.h>
+ 
+diff -urN --no-dereference pciutils-clean/lspci.c pciutils-workdir/lspci.c
+--- pciutils-clean/lspci.c
++++ pciutils-workdir/lspci.c
+@@ -44,7 +44,7 @@
+ "\n"
+ "Display options:\n"
+ "-v\t\tBe verbose (-vv or -vvv for higher verbosity)\n"
+-#ifdef PCI_OS_LINUX
++#if defined(PCI_OS_LINUX) || defined(PCI_OS_ZINNIA)
+ "-k\t\tShow kernel drivers handling each device\n"
+ #endif
+ "-x\t\tShow hex-dump of the standard part of the config space\n"
+@@ -70,7 +70,7 @@
+ "\n"
+ "Other options:\n"
+ "-i <file>\tUse specified ID database instead of %s\n"
+-#ifdef PCI_OS_LINUX
++#if defined(PCI_OS_LINUX) || defined(PCI_OS_ZINNIA)
+ "-p <file>\tLook up kernel modules in a given file instead of default modules.pcimap\n"
+ #endif
+ "-M\t\tEnable `bus mapping' mode (dangerous; root only)\n"
+@@ -1164,7 +1164,7 @@
+       case 'p':
+ 	opt_pcimap = optarg;
+ 	break;
+-#ifdef PCI_OS_LINUX
++#if defined(PCI_OS_LINUX) || defined(PCI_OS_ZINNIA)
+       case 'k':
+ 	opt_kernel++;
+ 	break;

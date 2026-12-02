@@ -1,0 +1,37 @@
+#! /bin/sh
+
+version=3.14.0
+revision=1
+tarball_url="https://github.com/pciutils/pciutils/releases/download/v${version}/pciutils-${version}.tar.gz"
+tarball_blake2b="3ab270c4523cc1968d5f3a03d2564eff5560b60eb8307bafe44ee240a6636dc676fbf0a28effe3c9abc99bfc86a975aea066d634a5e5adaffb2c63ba226511d9"
+hostdeps="gcc pkg-config"
+deps="core-libs"
+
+pciutils_make() {
+    make \
+        HOST="${JINX_ARCH}-zinnia" \
+        CROSS_COMPILE="${OS_TRIPLET}-" \
+        OPT="${TARGET_CFLAGS} ${TARGET_CPPFLAGS}" \
+        LDFLAGS="${TARGET_LDFLAGS}" \
+        PREFIX="${prefix}" \
+        SBINDIR="${prefix}/bin" \
+        SHARED=yes \
+        ZLIB=no \
+        DNS=no \
+        LIBKMOD=no \
+        HWDB=no \
+        STRIP= \
+        "$@"
+}
+
+build() {
+    cp -rp "${source_dir}"/. ./
+
+    pciutils_make -j${parallelism}
+}
+
+package() {
+    pciutils_make DESTDIR="${dest_dir}" install install-lib
+
+    post_package_strip
+}
