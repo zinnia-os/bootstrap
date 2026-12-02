@@ -1,12 +1,17 @@
 #! /bin/sh
 
-from_source=zinnia
+version=0.1.0
 revision=1
+git_url=https://github.com/zinnia-os/zinnia-utils.git
+commit=d09e0ae0084f293050964aa4c8c8a9222fa6af2b
+source_dir="utils"
+source_imagedeps="git"
+source_allow_network=yes
 hostdeps="gcc pkg-config"
 deps="core-libs"
 
 configure() {
-    meson_configure -Dtools_only=true
+    meson_configure
 }
 
 build() {
@@ -16,7 +21,6 @@ build() {
 package() {
     meson_install
 
-    install -Dm644 "${base_dir}/extras/zinnia-utils/dinit.d/devd" "${dest_dir}/etc/dinit.d/devd"
     install -d "${dest_dir}/etc/dinit.d/boot.d"
     touch "${dest_dir}/etc/dinit.d/boot.d/devd"
 }
