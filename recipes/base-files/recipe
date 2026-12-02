@@ -1,6 +1,6 @@
 #! /bin/sh
 
-version=0.0
+version=1
 revision=1
 source_dir="extras/base-files"
 skip_pkg_check=yes
