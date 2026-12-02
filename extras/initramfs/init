@@ -1,0 +1,108 @@
+#!/usr/bin/bash
+
+export PATH=/usr/bin
+shopt -s execfail
+
+ROOT=
+ROOTFSTYPE=ext2
+ROOTFLAGS=-r
+INIT=/usr/bin/dinit
+BREAK=
+BLACKLIST=" "
+
+log() {
+    echo "init: $*"
+}
+
+panic() {
+    log "$*"
+    log "Falling back to emergency shell..."
+    PS1='(initramfs) \w# ' bash -i
+}
+
+# Converts a GUID from bytes to text
+guid() {
+    local b=($(od -An -tx1 -N16 "$1" 2>/dev/null))
+    [ ${#b[@]} -eq 16 ] || { echo -; return; }
+    printf '%s%s%s%s-%s%s-%s%s-%s%s-%s%s%s%s%s%s\n' \
+        ${b[3]} ${b[2]} ${b[1]} ${b[0]} ${b[5]} ${b[4]} ${b[7]} ${b[6]} "${b[@]:8}"
+}
+
+# devtmpfs has nothing at this point, so we need to create the files.
+for node in misc/null misc/zero misc/full misc/random misc/urandom misc/kmsg tty/console tty/tty; do
+    [ -e /dev/${node#*/} ] && continue
+    s=($(stat -c '%t %T %a' /sys/$node/dev))
+    mknod -m ${s[2]} /dev/${node#*/} c 0x${s[0]} 0x${s[1]}
+done
+
+# Parse the kernel command line.
+read -ra args </sys/kernel/cmdline
+for x in "${args[@]}"; do
+    case $x in
+    root=*) ROOT=${x#root=} ;;
+    rootfstype=*) ROOTFSTYPE=${x#rootfstype=} ;;
+    rw) ROOTFLAGS= ;;
+    rd.init=*) INIT=${x#rd.init=} ;;
+    rd.blacklist=*) BLACKLIST+="${x#rd.blacklist=} " ;;
+    rd.break) BREAK=1 ;;
+    esac
+done
+
+# Load all kernel modules that aren't blacklisted.
+for mod in /usr/share/zinnia/modules/*.kso; do
+    [ -e "$mod" ] || continue
+    name=$(basename "$mod" .kso)
+    [[ $BLACKLIST == *" $name "* ]] && continue
+    log "Loading module $name"
+    insertmod "$mod"
+done
+
+attr=parttype
+id=0fc63daf-8483-4772-8e79-3d69d8477de4
+case $ROOT in
+PARTUUID=*) attr=partuuid id=${ROOT#PARTUUID=} ;;
+?*) path=$ROOT ;;
+esac
+
+# Wait up to 10 seconds for the root device to show up, then mount it.
+until [ -x /realfs$INIT ]; do
+    for i in {1..200}; do
+        dev=$path
+        if [ -z "$path" ]; then
+            for d in /sys/block/*; do
+                [ "$(guid $d/$attr)" = "${id,,}" ] && dev=$d/dev && break
+            done
+        fi
+        [ -e "$dev" ] && break
+        sleep 0.05
+    done
+    if [ ! -e "$dev" ]; then
+        panic "Timed out waiting for root device ${ROOT:-of type linux}"
+        continue
+    fi
+
+    log "Mounting $ROOTFSTYPE root $dev on /realfs"
+    if ! mount $ROOTFLAGS $ROOTFSTYPE /realfs $dev; then
+        panic "Unable to mount root $dev"
+        continue
+    fi
+    [ -x /realfs$INIT ] || panic "/realfs$INIT is not executable"
+done
+[ -n "$BREAK" ] && panic "Stopping before switching root"
+
+mount --move /dev /realfs/dev
+mount --move /sys /realfs/sys
+mount tmpfs /realfs/tmp
+mount tmpfs /realfs/var/run
+mkdir -p /realfs/dev/shm
+mount tmpfs /realfs/dev/shm
+chmod 1777 /realfs/dev/shm
+
+log "Switching to new root"
+mount --move /realfs /
+cd /
+exec env -i TERM=xterm-256color HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $INIT
+
+while true; do
+    panic "Unable to run $INIT"
+done

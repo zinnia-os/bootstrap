@@ -9,3 +9,8 @@ timeout: 5
 	protocol: efi
 	path: boot():/zinnia.efi
 	cmdline: initrd=/initramfs.tar root=@ROOT@ rd.init=/usr/bin/bash
+
+/Zinnia (Emergency Shell)
+	protocol: efi
+	path: boot():/zinnia.efi
+	cmdline: initrd=/initramfs.tar rd.root=@ROOT@ rd.break

@@ -1,6 +1,6 @@
 #! /bin/sh
 
-version=1
+version=2
 revision=1
 source_dir="extras/base-files"
 skip_pkg_check=yes
@@ -10,6 +10,7 @@ package() {
     mkdir -pv "${dest_dir}/etc"
     mkdir -pv "${dest_dir}/home/zinnia"
     mkdir -pv "${dest_dir}/run"
+    mkdir -pv "${dest_dir}/sys"
     mkdir -pv "${dest_dir}/root"
     mkdir -pv "${dest_dir}/tmp"
     mkdir -pv "${dest_dir}/usr"
